@@ -33,6 +33,16 @@ def main():
         default=None,
         help="LLM-постпроцессинг (коррекция пунктуации): on / off (по умолчанию из .env)",
     )
+    parser.add_argument(
+        "--llm-mode",
+        choices=["editorial", "natural", "punctuation"],
+        default=None,
+        help=(
+            "Режим LLM-постпроцессинга: editorial (знаки + латиница + лёгкая редактура), "
+            "natural (знаки + правка распознавания), punctuation (только знаки). "
+            "По умолчанию из .env"
+        ),
+    )
 
     args = parser.parse_args()
 
@@ -44,6 +54,8 @@ def main():
         vt.WHISPER_MODEL_PATH = f"models/whisper-{args.size}"
     if args.llm is not None:
         vt.LLM_POSTPROCESS = args.llm == "on"
+    if args.llm_mode is not None:
+        vt.LLM_POSTPROCESS_MODE = args.llm_mode
 
     # Читаемый вывод конфигурации
     model_label = (
@@ -52,11 +64,12 @@ def main():
         else vt._stt_model_label()
     )
     llm_status = "ВКЛ" if vt.LLM_POSTPROCESS else "ВЫКЛ"
+    llm_mode = vt.LLM_POSTPROCESS_MODE if vt.LLM_POSTPROCESS else "—"
 
     print(f"\n=== VoiceTranslator ===")
     print(f"  STT-провайдер : {vt.STT_PROVIDER}")
     print(f"  Модель        : {model_label}")
-    print(f"  LLM-постпроцессинг: {llm_status}")
+    print(f"  LLM-постпроцессинг: {llm_status} ({llm_mode})")
     print(f"  Proкси        : {cfg.PROXY_STRING or 'нет'}")
     print(f"  Device        : {vt._stt_device_label()}")
     print()

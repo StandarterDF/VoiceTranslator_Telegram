@@ -109,6 +109,7 @@ TUI построен на фреймворке [Textual](https://textual.textual
 | `--provider` | `vosk`, `google`, `faster_whisper`, `deepseek` | из `.env` | STT-провайдер |
 | `--size` | `tiny`, `base`, `small`, `large-v3-turbo` | из `.env` | Размер Whisper-модели |
 | `--llm` | `on`, `off` | из `.env` | Включить LLM-постпроцессинг |
+| `--llm-mode` | `editorial`, `natural`, `punctuation` | из `.env` | Режим постпроцессинга |
 
 **Примеры:**
 
@@ -118,6 +119,9 @@ python run.py --provider faster_whisper --size small
 
 # Google + LLM-постпроцессинг
 python run.py --provider google --llm on
+
+# LLM-постпроцессинг в режиме редактуры (латиница для терминов)
+python run.py --llm on --llm-mode editorial
 
 # Vosk без коррекции
 python run.py --provider vosk --llm off
@@ -129,7 +133,7 @@ python run.py --provider deepseek
 python run.py
 ```
 
-**Важно:** `--llm` включает коррекцию пунктуации через LLM-модель для **любого** STT-провайдера (раньше была доступна только для `google`).
+**Важно:** `--llm` включает коррекцию пунктуации через LLM-модель для **любого** STT-провайдера (раньше была доступна только для `google`). Режим задаётся `--llm-mode` или `LLM_POSTPROCESS_MODE` в `.env` (по умолчанию `editorial`).
 
 ## Конфигурация (.env)
 
