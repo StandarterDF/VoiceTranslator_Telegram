@@ -4,7 +4,7 @@
 
 ## Описание
 
-Бот принимает голосовые сообщения в Telegram, распознаёт речь через выбранный STT-провайдер (Vosk / Google / Faster Whisper) и при необходимости исправляет пунктуацию через OpenAI-совместимый API. Управление LLM-постпроцессингом (коррекцией пунктуации) доступно для ЛЮБОГО провайдера через флаг `--llm` или переменную `LLM_POSTPROCESS`.
+Бот принимает голосовые сообщения в Telegram, распознаёт речь через выбранный STT-провайдер (Vosk / Google / Faster Whisper / DeepSeek ASR) и при необходимости исправляет пунктуацию через OpenAI-совместимый API. Управление LLM-постпроцессингом (коррекцией пунктуации) доступно для ЛЮБОГО провайдера через флаг `--llm` или переменную `LLM_POSTPROCESS`.
 
 **Особенности:**
 - CUDA / CPU авто-детект, float16 на GPU
@@ -62,9 +62,12 @@ pip install -r requirements.txt
 | `LLM_REASONING_EFFORT` | `off` | Режим «мышления» модели: `off`, `low`, `high`, `max`. `off` отключает рассуждения (быстрее) |
 | `LLM_API_TYPE` | авто | Тип API: `deepseek` (top-level `thinking`) или `openai` (`reasoning_effort`). Пусто — автоопределение по `OPENAI_BASE_URL` |
 | `PROXY_STRING` | — | SOCKS5/HTTP прокси для Telegram API |
-| `STT_PROVIDER` | `faster_whisper` | Провайдер: `google`, `vosk`, `faster_whisper` |
+| `STT_PROVIDER` | `faster_whisper` | Провайдер: `google`, `vosk`, `faster_whisper`, `deepseek` |
 | `VOSK_MODEL_PATH` | `models/vosk-model-small-ru-0.22` | Путь к модели Vosk |
 | `WHISPER_MODEL_SIZE` | `small` | Размер модели: `tiny`, `base`, `small`, `large-v3-turbo` |
+| `DEEPSEEK_API_KEY` | — | API-ключ DeepSeek для ASR (только при `STT_PROVIDER=deepseek`). Если пусто, а `LLM_API_TYPE=deepseek` — берётся `OPENAI_API_KEY` |
+| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | Базовый URL DeepSeek API |
+| `DEEPSEEK_ASR_TIMEOUT` | `180` | Таймаут запроса к DeepSeek ASR, секунды |
 | `LLM_POSTPROCESS` | `off` | Включить LLM-постпроцессинг (коррекцию пунктуации): `on`, `off` |
 | `ALLOWED_CHAT_IDS` | — | Кто может пользоваться ботом (ChatID через запятую, напр. `123456789,987654321`). Пусто — бот закрыт для всех. Узнать свой ID: @userinfobot |
 | `HEALTH_ENABLED` | `on` | Включить HTTP-сервер: `/health` + `/stats` (дашборд статистики) (`on`/`off`) |
@@ -102,7 +105,7 @@ TUI построен на фреймворке [Textual](https://textual.textual
 
 | Аргумент | Допустимые значения | По умолчанию | Описание |
 |---|---|---|---|
-| `--provider` | `vosk`, `google`, `faster_whisper` | из `.env` | STT-провайдер |
+| `--provider` | `vosk`, `google`, `faster_whisper`, `deepseek` | из `.env` | STT-провайдер |
 | `--size` | `tiny`, `base`, `small`, `large-v3-turbo` | из `.env` | Размер Whisper-модели |
 | `--llm` | `on`, `off` | из `.env` | Включить LLM-постпроцессинг |
 
@@ -117,6 +120,9 @@ python run.py --provider google --llm on
 
 # Vosk без коррекции
 python run.py --provider vosk --llm off
+
+# DeepSeek ASR (нужен DEEPSEEK_API_KEY)
+python run.py --provider deepseek
 
 # По умолчанию из .env
 python run.py
@@ -133,6 +139,21 @@ python run.py
 | `google` | Google Speech Recognition | ✓ | нет | требуется | среднее |
 | `vosk` | Vosk (локально) | ✓ | нет | не требуется | низкое |
 | `faster_whisper` | CTranslate2 Whisper | ✓ | нет | не требуется | **отличное** |
+| `deepseek` | DeepSeek ASR (облако) | ✓ | да (`DEEPSEEK_API_KEY`) | требуется | высокое (с пунктуацией) |
+
+### DeepSeek ASR
+
+Облачное распознавание DeepSeek: `POST /v1/tools/asr` (см. [документацию](https://api-docs.deepseek.com/api/asr/)).
+
+- Язык определяется автоматически, **русский поддерживается** (как и ещё ~20 языков).
+- Лимиты одного запроса: **120 секунд и 8 MiB**. Бот сам режет аудио длиннее 110 с на части и склеивает текст.
+- Ошибки `408`/`429`/`503`/`504` повторяются с задержкой (до 3 попыток).
+- Если настроен `PROXY_STRING`, запрос сначала идёт через прокси, а при сетевой ошибке — напрямую.
+- Цена: ~$0.058–0.116 за час аудио (актуальные тарифы — на сайте DeepSeek).
+
+> **Про озвучку (TTS):** у DeepSeek есть `/v1/tools/tts`, но он поддерживает только
+> zh, yue, en, ja, ko, ms, ar, id, th, vi — **русского языка там нет**, поэтому
+> для русской озвучки этот API не подходит.
 
 ### Whisper модели
 

@@ -24,6 +24,7 @@ IS_SOCKS = PROXY_SCHEME.startswith("socks")
 # google          — Google Speech Recognition (онлайн, бесплатно)
 # vosk            — Vosk (локально, без интернета)
 # faster_whisper  — Faster Whisper (локально, CTranslate2, наилучшее качество)
+# deepseek        — DeepSeek ASR (облако, ключ DEEPSEEK_API_KEY, русский поддерживается)
 STT_PROVIDER = os.getenv("STT_PROVIDER", "google")
 VOSK_MODEL_PATH = os.getenv("VOSK_MODEL_PATH", "models/vosk-model-small-ru-0.22")
 WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL_SIZE", "small")
@@ -71,6 +72,18 @@ LLM_REASONING_EFFORT = _parse_reasoning_effort(os.getenv("LLM_REASONING_EFFORT",
 LLM_API_TYPE = os.getenv("LLM_API_TYPE", "").strip().lower()
 if LLM_API_TYPE not in ("openai", "deepseek"):
     LLM_API_TYPE = "deepseek" if "deepseek" in OPENAI_BASE_URL.lower() else "openai"
+
+# DeepSeek ASR (распознавание речи в облаке)
+# https://api-docs.deepseek.com/api/asr/
+# Активируется через STT_PROVIDER=deepseek. Ключ можно не дублировать:
+# если DeepSeek уже используется для LLM (LLM_API_TYPE=deepseek), берётся OPENAI_API_KEY.
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "").strip()
+DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip(
+    "/"
+)
+DEEPSEEK_ASR_TIMEOUT = int(os.getenv("DEEPSEEK_ASR_TIMEOUT", "180"))
+if not DEEPSEEK_API_KEY and LLM_API_TYPE == "deepseek":
+    DEEPSEEK_API_KEY = OPENAI_API_KEY
 
 # HTTP health-эндпоинт для UptimeKuma и т.п.
 HEALTH_ENABLED = os.getenv("HEALTH_ENABLED", "on").lower() in (

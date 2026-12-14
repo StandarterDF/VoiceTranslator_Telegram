@@ -29,6 +29,9 @@ from config import (
     WHISPER_COMPUTE,
     LLM_API_TYPE,
     LLM_REASONING_EFFORT,
+    DEEPSEEK_API_KEY,
+    DEEPSEEK_BASE_URL,
+    DEEPSEEK_ASR_TIMEOUT,
     HEALTH_ENABLED,
     HEALTH_HOST,
     HEALTH_PORT,
@@ -103,7 +106,16 @@ def _stt_model_label() -> str:
         return WHISPER_MODEL_SIZE
     if STT_PROVIDER == "vosk":
         return os.path.basename(VOSK_MODEL_PATH.rstrip("/\\"))
+    if STT_PROVIDER == "deepseek":
+        return "deepseek-asr"
     return "google"
+
+
+def _stt_device_label() -> str:
+    """Где выполняется распознавание: локальный GPU/CPU или облако."""
+    if STT_PROVIDER in ("google", "deepseek"):
+        return "cloud"
+    return "GPU" if WHISPER_DEVICE == "cuda" else "CPU"
 
 
 def _health_payload() -> dict:
@@ -111,8 +123,8 @@ def _health_payload() -> dict:
         state = dict(_health_state)
     state["uptime"] = int(time.time() - state.pop("started_at"))
     state["provider"] = STT_PROVIDER
-    state["model"] = WHISPER_MODEL_SIZE if STT_PROVIDER == "faster_whisper" else None
-    state["device"] = "GPU" if WHISPER_DEVICE == "cuda" else "CPU"
+    state["model"] = _stt_model_label()
+    state["device"] = _stt_device_label()
     return state
 
 
@@ -861,12 +873,168 @@ def _transcribe_faster_whisper(file_path: str, max_retries: int = 3) -> str | No
     return None
 
 
+# ---------------------------------------------------------------------------
+# DeepSeek ASR (https://api-docs.deepseek.com/api/asr/)
+# Один запрос: не более 120 секунд и 8 MiB аудио. Длинное аудио режем сами.
+# ---------------------------------------------------------------------------
+
+DEEPSEEK_ASR_MAX_SECONDS = 110
+DEEPSEEK_ASR_MAX_BYTES = 8 * 1024 * 1024
+DEEPSEEK_ASR_RETRY_STATUSES = (408, 429, 500, 502, 503, 504)
+
+
+def _wav_duration(file_path: str) -> float | None:
+    """Длительность WAV в секундах (None, если файл не читается)."""
+    try:
+        with wave.open(file_path, "rb") as wf:
+            rate = wf.getframerate()
+            return wf.getnframes() / rate if rate else None
+    except Exception:
+        return None
+
+
+def _deepseek_asr_request(file_path: str, max_retries: int = 3) -> str | None:
+    """Один запрос к DeepSeek ASR. Возвращает распознанный текст или None."""
+    url = f"{DEEPSEEK_BASE_URL}/v1/tools/asr"
+    headers = {"Authorization": f"Bearer {DEEPSEEK_API_KEY}"}
+    # Если прокси настроен, сначала пробуем через него, а при сетевой ошибке
+    # один раз переключаемся на прямое соединение.
+    use_proxy = bool(PROXY_STRING)
+    attempt = 0
+    last_error = None
+
+    while attempt < max_retries:
+        try:
+            logger.info(
+                "DeepSeek ASR: распознавание %s%s",
+                os.path.basename(file_path),
+                " (через прокси)" if use_proxy else "",
+            )
+            with open(file_path, "rb") as fh:
+                resp = requests.post(
+                    url,
+                    headers=headers,
+                    files={"file": (os.path.basename(file_path), fh, "audio/wav")},
+                    proxies=get_proxy_dict() if use_proxy else None,
+                    timeout=(20, DEEPSEEK_ASR_TIMEOUT),
+                )
+        except requests.RequestException as e:
+            last_error = e
+            logger.error(
+                "DeepSeek ASR: сетевая ошибка (попытка %s/%s): %s",
+                attempt + 1,
+                max_retries,
+                e,
+            )
+            if use_proxy:
+                logger.warning("DeepSeek ASR: прокси недоступен, пробую напрямую")
+                use_proxy = False
+                continue
+            attempt += 1
+            if attempt < max_retries:
+                time.sleep(2 * attempt)
+            continue
+
+        if resp.status_code == 200:
+            try:
+                text = (resp.json().get("text") or "").strip()
+            except ValueError:
+                logger.error("DeepSeek ASR: в ответе не JSON: %s", resp.text[:300])
+                return None
+            if text:
+                logger.info("DeepSeek ASR: получено %s символов", len(text))
+                return text
+            logger.warning("DeepSeek ASR не распознал речь")
+            return None
+
+        if resp.status_code == 401:
+            logger.error("DeepSeek ASR: 401 Unauthorized — проверьте DEEPSEEK_API_KEY")
+            return None
+        if resp.status_code == 413:
+            logger.error("DeepSeek ASR: 413 — файл больше 8 MiB")
+            return None
+
+        body = (resp.text or "")[:300]
+        if resp.status_code in DEEPSEEK_ASR_RETRY_STATUSES:
+            last_error = f"HTTP {resp.status_code}: {body}"
+            logger.warning(
+                "DeepSeek ASR: HTTP %s, повтор (попытка %s/%s)",
+                resp.status_code,
+                attempt + 1,
+                max_retries,
+            )
+            attempt += 1
+            if attempt < max_retries:
+                time.sleep(2 * attempt)
+            continue
+
+        logger.error("DeepSeek ASR: HTTP %s: %s", resp.status_code, body)
+        return None
+
+    logger.error("DeepSeek ASR: не удалось распознать (%s)", last_error)
+    return None
+
+
+def _transcribe_deepseek_split(file_path: str, max_retries: int = 3) -> str | None:
+    """Режет длинное аудио на части по DEEPSEEK_ASR_MAX_SECONDS и склеивает текст."""
+    segments_dir = os.path.join(
+        os.path.dirname(os.path.abspath(file_path)), "deepseek_segments"
+    )
+    segments: list[str] = []
+    try:
+        segments = split_audio_file(
+            file_path, segments_dir, segment_length_ms=DEEPSEEK_ASR_MAX_SECONDS * 1000
+        )
+        parts = []
+        for seg_path in segments:
+            seg_text = _deepseek_asr_request(seg_path, max_retries)
+            if seg_text:
+                parts.append(seg_text)
+        text = " ".join(parts).strip()
+        return text or None
+    except Exception as e:
+        logger.error("DeepSeek ASR: ошибка обработки по частям: %s", e)
+        return None
+    finally:
+        for seg_path in segments:
+            try:
+                os.remove(seg_path)
+            except OSError:
+                pass
+
+
+def _transcribe_deepseek(file_path: str, max_retries: int = 3) -> str | None:
+    if not DEEPSEEK_API_KEY:
+        logger.error(
+            "DeepSeek ASR: не задан DEEPSEEK_API_KEY (или OPENAI_API_KEY при LLM_API_TYPE=deepseek)"
+        )
+        return None
+
+    duration = _wav_duration(file_path)
+    size = os.path.getsize(file_path) if os.path.exists(file_path) else 0
+    too_long = duration is not None and duration > DEEPSEEK_ASR_MAX_SECONDS
+    too_big = size > DEEPSEEK_ASR_MAX_BYTES
+
+    if too_long or too_big:
+        logger.info(
+            "DeepSeek ASR: аудио %.0f с / %.1f МБ — режу на части по %s с",
+            duration or 0.0,
+            size / 1024 / 1024,
+            DEEPSEEK_ASR_MAX_SECONDS,
+        )
+        return _transcribe_deepseek_split(file_path, max_retries)
+
+    return _deepseek_asr_request(file_path, max_retries)
+
+
 def transcribe_audio(file_path: str, max_retries: int = 3) -> str | None:
     logger.info("STT провайдер: %s", STT_PROVIDER)
     if STT_PROVIDER == "vosk":
         return _transcribe_vosk(file_path, max_retries)
     if STT_PROVIDER == "faster_whisper":
         return _transcribe_faster_whisper(file_path, max_retries)
+    if STT_PROVIDER == "deepseek":
+        return _transcribe_deepseek(file_path, max_retries)
     return _transcribe_google(file_path, max_retries)
 
 

@@ -17,9 +17,9 @@ def main():
     )
     parser.add_argument(
         "--provider",
-        choices=["vosk", "google", "faster_whisper"],
+        choices=["vosk", "google", "faster_whisper", "deepseek"],
         default=None,
-        help="STT-провайдер: vosk, google, faster_whisper (по умолчанию из .env)",
+        help="STT-провайдер: vosk, google, faster_whisper, deepseek (по умолчанию из .env)",
     )
     parser.add_argument(
         "--size",
@@ -46,7 +46,11 @@ def main():
         vt.LLM_POSTPROCESS = args.llm == "on"
 
     # Читаемый вывод конфигурации
-    model_label = vt.WHISPER_MODEL_SIZE if vt.STT_PROVIDER == "faster_whisper" else "--"
+    model_label = (
+        vt.WHISPER_MODEL_SIZE
+        if vt.STT_PROVIDER == "faster_whisper"
+        else vt._stt_model_label()
+    )
     llm_status = "ВКЛ" if vt.LLM_POSTPROCESS else "ВЫКЛ"
 
     print(f"\n=== VoiceTranslator ===")
@@ -54,7 +58,7 @@ def main():
     print(f"  Модель        : {model_label}")
     print(f"  LLM-постпроцессинг: {llm_status}")
     print(f"  Proкси        : {cfg.PROXY_STRING or 'нет'}")
-    print(f"  Device        : {cfg.WHISPER_DEVICE}")
+    print(f"  Device        : {vt._stt_device_label()}")
     print()
 
     # Запускаем бота

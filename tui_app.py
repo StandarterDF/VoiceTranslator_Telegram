@@ -63,6 +63,7 @@ PROVIDER_KEYS = {
     "4": ("faster_whisper", "base"),
     "5": ("faster_whisper", "small"),
     "6": ("faster_whisper", "large-v3-turbo"),
+    "7": ("deepseek", None),
 }
 
 PROVIDER_LABELS = [
@@ -72,6 +73,7 @@ PROVIDER_LABELS = [
     ("4", "Whisper base  (~150 MB)"),
     ("5", "Whisper small (~500 MB)"),
     ("6", "Whisper large-v3-turbo (~1.2 GB, best)"),
+    ("7", "DeepSeek ASR (online, API key)"),
 ]
 
 
@@ -397,8 +399,12 @@ class BotTUI(App):
 
     def _update_status(self):
         provider = vt.STT_PROVIDER
-        model_size = vt.WHISPER_MODEL_SIZE if provider == "faster_whisper" else "--"
-        device = "GPU" if cfg.WHISPER_DEVICE == "cuda" else "CPU"
+        model_size = (
+            vt.WHISPER_MODEL_SIZE
+            if provider == "faster_whisper"
+            else vt._stt_model_label()
+        )
+        device = vt._stt_device_label()
         uptime = str(datetime.now() - self.start_time).split(".")[0]
 
         if not self._bot_started:
