@@ -469,10 +469,6 @@ if proxies:
 else:
     logger.info("Бот работает без прокси")
 
-# Прокси может отказать в любой момент: после первой сетевой ошибки
-# переключаемся на прямое соединение до перезапуска процесса.
-_proxy_broken = False
-
 
 def _mask_token(text) -> str:
     """Скрыть токен бота в сообщениях об ошибках перед записью в лог."""
@@ -483,26 +479,23 @@ def _mask_token(text) -> str:
 
 
 def _active_proxies() -> dict | None:
-    """Прокси для запросов: None, если прокси отключён или недоступен."""
-    return None if _proxy_broken else (proxies or None)
+    """Прокси для всех сетевых запросов.
+
+    Если прокси задан, прямое соединение не используется никогда: при
+    недоступности прокси запросы падают и повторяются через паузу, но не
+    уходят напрямую в обход прокси.
+    """
+    return proxies or None
 
 
-def _mark_proxy_broken(reason) -> None:
-    """Запомнить, что прокси не работает, и отключить его для telebot."""
-    global _proxy_broken
-    if _proxy_broken or not proxies:
-        return
-    _proxy_broken = True
+def _sync_telebot_proxy() -> None:
+    """Всегда использовать прокси для telebot, если он задан."""
     try:
         import telebot.apihelper
 
-        telebot.apihelper.proxy = None
+        telebot.apihelper.proxy = {"https": PROXY_STRING} if PROXY_STRING else None
     except Exception:
         pass
-    logger.warning(
-        "Прокси недоступен (%s). Переключаюсь на прямое соединение.",
-        _mask_token(reason),
-    )
 
 
 # Конфигурация OpenAI API
@@ -570,10 +563,7 @@ def _get_google_proxy_url() -> str | None:
 def create_bot() -> telebot.TeleBot:
     import telebot.apihelper
 
-    if PROXY_STRING and not _proxy_broken:
-        telebot.apihelper.proxy = {"https": PROXY_STRING}
-    else:
-        telebot.apihelper.proxy = None
+    _sync_telebot_proxy()
     b = telebot.TeleBot(API_TOKEN)
 
     def _is_authorized(message) -> bool:
@@ -782,6 +772,11 @@ def _transcribe_google(file_path: str, max_retries: int = 3) -> str | None:
     import urllib.request
 
     proxy_url = _get_google_proxy_url()
+    if PROXY_STRING and not proxy_url:
+        logger.error(
+            "Google STT: прокси не поддерживает HTTP, прямое соединение запрещено"
+        )
+        return None
     if proxy_url:
         logger.info("Google STT через прокси: %s", proxy_url)
         handler = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
@@ -1018,8 +1013,7 @@ def _deepseek_asr_request(file_path: str, max_retries: int = 3) -> str | None:
     """Один запрос к DeepSeek ASR. Возвращает распознанный текст или None."""
     url = f"{DEEPSEEK_BASE_URL}/v1/tools/asr"
     headers = {"Authorization": f"Bearer {DEEPSEEK_API_KEY}"}
-    # Если прокси настроен, сначала пробуем через него, а при сетевой ошибке
-    # один раз переключаемся на прямое соединение.
+    # Если прокси настроен, используем только его: прямое соединение запрещено.
     use_proxy = bool(PROXY_STRING)
     attempt = 0
     last_error = None
@@ -1047,10 +1041,6 @@ def _deepseek_asr_request(file_path: str, max_retries: int = 3) -> str | None:
                 max_retries,
                 e,
             )
-            if use_proxy:
-                logger.warning("DeepSeek ASR: прокси недоступен, пробую напрямую")
-                use_proxy = False
-                continue
             attempt += 1
             if attempt < max_retries:
                 time.sleep(2 * attempt)
@@ -1405,9 +1395,6 @@ def _telegram_get_file_path(file_id, max_retries: int = 3) -> str:
                 max_retries,
                 _mask_token(e),
             )
-            if not _proxy_broken and proxies:
-                _mark_proxy_broken(e)
-                continue
             attempt += 1
             if attempt < max_retries:
                 time.sleep(2)
@@ -1454,9 +1441,6 @@ def _download_voice(file_id, max_retries: int = 3):
                 max_retries,
                 _mask_token(e),
             )
-            if not _proxy_broken and proxies:
-                _mark_proxy_broken(e)
-                continue
             attempt += 1
             if attempt < max_retries:
                 time.sleep(2)
@@ -1558,7 +1542,7 @@ def _handle_stop_signal(signum, frame):
 
 
 def start_polling():
-    """Запуск polling-цикла с fallback на прямое соединение при недоступности прокси."""
+    """Запуск polling-цикла; при заданном прокси прямое соединение не используется."""
     start_health_server()
     set_polling_active(True)
     try:
@@ -1571,17 +1555,11 @@ def start_polling():
         while not _stop_event.is_set():
             try:
                 set_health_error(None)
+                _sync_telebot_proxy()
                 bot.polling()
             except requests.exceptions.ConnectionError as e:
                 logger.error("Ошибка подключения к Telegram API: %s", _mask_token(e))
                 set_health_error(f"ConnectionError: {_mask_token(e)}")
-                if not _proxy_broken and proxies:
-                    os.environ.pop("HTTP_PROXY", None)
-                    os.environ.pop("HTTPS_PROXY", None)
-                    os.environ.pop("SOCKS_PROXY", None)
-                    _mark_proxy_broken(e)
-                    create_bot()
-                    continue
                 logger.info("Повтор через 10 секунд...")
                 _stop_event.wait(10)
             except KeyboardInterrupt:
