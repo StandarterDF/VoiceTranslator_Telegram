@@ -55,6 +55,15 @@ LLM_POSTPROCESS = os.getenv("LLM_POSTPROCESS", "off").lower() in (
     "on",
 )
 
+# Режим LLM-постпроцессинга:
+#   punctuation — только пунктуация и регистр, слова не трогать;
+#   natural     — то же + правка явных ошибок распознавания и согласования;
+#   editorial   — то же + возврат англицизмов в латиницу (Heretic, LoRA, VRAM)
+#                 и минимальная редактура ради связности.
+LLM_POSTPROCESS_MODE = os.getenv("LLM_POSTPROCESS_MODE", "editorial").strip().lower()
+if LLM_POSTPROCESS_MODE not in ("punctuation", "natural", "editorial"):
+    LLM_POSTPROCESS_MODE = "editorial"
+
 
 # Режим "мышления" LLM (аналог reasoning_effort из AILibreTranslater).
 # off / none / пусто -> мышление отключено; low / high / max -> включено.
