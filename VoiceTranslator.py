@@ -62,14 +62,28 @@ os.makedirs("logs", exist_ok=True)
 # Настройка логирования
 log_filename = f"logs/{os.path.basename(__file__).replace('.py', '')}_{datetime.datetime.now().strftime('%Y-%m-%d')}.log"
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
-)
+LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+
+
+class _TokenMaskFormatter(logging.Formatter):
+    """Форматтер, вычищающий токен бота из сообщений и трейсбеков."""
+
+    def format(self, record):
+        text = super().format(record)
+        if BOT_TOKEN:
+            text = text.replace(BOT_TOKEN, "***")
+        return text
+
+
+logging.basicConfig(format=LOG_FORMAT, level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+formatter = _TokenMaskFormatter(LOG_FORMAT)
+for _h in logging.getLogger().handlers:
+    _h.setFormatter(formatter)
 
 # Добавляем FileHandler
 handler = logging.FileHandler(log_filename, encoding="utf-8")
-formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 handler.setFormatter(formatter)
 logger.addHandler(handler)
 
@@ -407,9 +421,17 @@ class OpenAIClient:
                 usage = response_json.get("usage")
                 if isinstance(usage, dict):
                     self.last_usage = usage
-                corrected_text = response_json["choices"][0]["message"][
-                    "content"
-                ].strip()
+                content = response_json["choices"][0]["message"].get("content")
+                if not isinstance(content, str):
+                    logger.warning(
+                        "LLM вернула пустой content (тип %s), оставляю исходный текст",
+                        type(content).__name__,
+                    )
+                    return text
+                corrected_text = content.strip()
+                if not corrected_text:
+                    logger.warning("LLM вернула пустой текст, оставляю исходный")
+                    return text
 
                 # Защита от инжекта: если модель вернула больше 10 строк или содержит
                 # характерные маркеры диалога — значит инжект сработал,
@@ -446,6 +468,42 @@ if proxies:
     )
 else:
     logger.info("Бот работает без прокси")
+
+# Прокси может отказать в любой момент: после первой сетевой ошибки
+# переключаемся на прямое соединение до перезапуска процесса.
+_proxy_broken = False
+
+
+def _mask_token(text) -> str:
+    """Скрыть токен бота в сообщениях об ошибках перед записью в лог."""
+    s = str(text)
+    if API_TOKEN:
+        s = s.replace(API_TOKEN, "***")
+    return s
+
+
+def _active_proxies() -> dict | None:
+    """Прокси для запросов: None, если прокси отключён или недоступен."""
+    return None if _proxy_broken else (proxies or None)
+
+
+def _mark_proxy_broken(reason) -> None:
+    """Запомнить, что прокси не работает, и отключить его для telebot."""
+    global _proxy_broken
+    if _proxy_broken or not proxies:
+        return
+    _proxy_broken = True
+    try:
+        import telebot.apihelper
+
+        telebot.apihelper.proxy = None
+    except Exception:
+        pass
+    logger.warning(
+        "Прокси недоступен (%s). Переключаюсь на прямое соединение.",
+        _mask_token(reason),
+    )
+
 
 # Конфигурация OpenAI API
 openai_client = OpenAIClient()
@@ -512,7 +570,7 @@ def _get_google_proxy_url() -> str | None:
 def create_bot() -> telebot.TeleBot:
     import telebot.apihelper
 
-    if PROXY_STRING:
+    if PROXY_STRING and not _proxy_broken:
         telebot.apihelper.proxy = {"https": PROXY_STRING}
     else:
         telebot.apihelper.proxy = None
@@ -1248,7 +1306,17 @@ def _transcribe_and_correct(wav_path, message, long_msg):
 
         if needs_correction:
             llm_start = time.monotonic()
-            corrected = openai_client.correct_punctuation(text)
+            try:
+                corrected = openai_client.correct_punctuation(text)
+            except Exception as e:
+                # Постобработка не должна терять уже распознанный текст
+                logger.error(
+                    "LLM-постпроцессинг упал (%s: %s), отправляю исходный текст",
+                    type(e).__name__,
+                    e,
+                    exc_info=True,
+                )
+                corrected = text
             llm_s = time.monotonic() - llm_start
             llm_used = True
             usage = openai_client.last_usage or {}
@@ -1304,16 +1372,57 @@ def _transcribe_and_correct(wav_path, message, long_msg):
                 logger.warning(f"Не удалось удалить сообщение о начале обработки: {e}")
 
 
+def _telegram_get_file_path(file_id, max_retries: int = 3) -> str:
+    """Вызов Telegram getFile с таймаутами, ретраями и fallback с прокси.
+
+    Штатный ``bot.get_file`` использует глобальные таймауты telebot (15 с) и
+    падает на медленном SOCKS-прокси. Здесь свой запрос с запасом по времени.
+    """
+    import telebot.apihelper
+
+    api_url = telebot.apihelper.API_URL or "https://api.telegram.org/bot{0}/{1}"
+    url = api_url.format(API_TOKEN, "getFile")
+    last_err = None
+    attempt = 0
+    while attempt < max_retries:
+        try:
+            resp = requests.post(
+                url,
+                data={"file_id": file_id},
+                proxies=_active_proxies(),
+                timeout=(20, 60),
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            if not payload.get("ok"):
+                raise RuntimeError(f"getFile: {payload.get('description') or payload}")
+            return payload["result"]["file_path"]
+        except requests.RequestException as e:
+            last_err = e
+            logger.warning(
+                "getFile: ошибка (попытка %s/%s): %s",
+                attempt + 1,
+                max_retries,
+                _mask_token(e),
+            )
+            if not _proxy_broken and proxies:
+                _mark_proxy_broken(e)
+                continue
+            attempt += 1
+            if attempt < max_retries:
+                time.sleep(2)
+    raise RuntimeError(f"Не удалось получить голосовой файл: {_mask_token(last_err)}")
+
+
 def _download_voice(file_id, max_retries: int = 3):
-    """Скачивает голосовой файл с таймаутом.
+    """Скачивает голосовой файл с таймаутом и retry-ами.
 
     Штатный ``bot.download_file`` (telebot) делает запрос без таймаута и может
     висеть бесконечно, поэтому качаем сами через requests с ограничением.
     """
     import telebot.apihelper
 
-    new_file = bot.get_file(file_id)
-    file_path = new_file.file_path
+    file_path = _telegram_get_file_path(file_id, max_retries)
     logger.info(f"Получение файла: {file_path}")
 
     if telebot.apihelper.FILE_URL:
@@ -1326,9 +1435,10 @@ def _download_voice(file_id, max_retries: int = 3):
     local_path = os.path.join(temp_dir, f"{file_id}.ogg")
 
     last_err = None
-    for attempt in range(max_retries):
+    attempt = 0
+    while attempt < max_retries:
         try:
-            resp = requests.get(url, proxies=proxies or None, timeout=(15, 60))
+            resp = requests.get(url, proxies=_active_proxies(), timeout=(20, 90))
             resp.raise_for_status()
             with open(local_path, "wb") as f:
                 f.write(resp.content)
@@ -1342,13 +1452,15 @@ def _download_voice(file_id, max_retries: int = 3):
                 "Ошибка скачивания файла (попытка %s/%s): %s",
                 attempt + 1,
                 max_retries,
-                str(e).replace(API_TOKEN, "***"),
+                _mask_token(e),
             )
-            if attempt < max_retries - 1:
+            if not _proxy_broken and proxies:
+                _mark_proxy_broken(e)
+                continue
+            attempt += 1
+            if attempt < max_retries:
                 time.sleep(2)
-    raise RuntimeError(
-        f"Не удалось скачать голосовой файл: {str(last_err).replace(API_TOKEN, '***')}"
-    )
+    raise RuntimeError(f"Не удалось скачать голосовой файл: {_mask_token(last_err)}")
 
 
 def handle_replied_voice(message):
@@ -1371,9 +1483,15 @@ def handle_replied_voice(message):
         )
     except Exception as e:
         logger.error("Ошибка обработки голосового: %s", e, exc_info=True)
+        hint = (
+            f" ({type(e).__name__})"
+            if getattr(message.chat, "type", "") == "private"
+            else ""
+        )
         try:
             bot.reply_to(
-                message, "Ошибка обработки голосового сообщения. Попробуйте ещё раз."
+                message,
+                f"Ошибка обработки голосового сообщения{hint}. Попробуйте ещё раз.",
             )
         except Exception:
             pass
@@ -1408,9 +1526,15 @@ def handle_voice_message(message):
         )
     except Exception as e:
         logger.error("Ошибка обработки голосового: %s", e, exc_info=True)
+        hint = (
+            f" ({type(e).__name__})"
+            if getattr(message.chat, "type", "") == "private"
+            else ""
+        )
         try:
             bot.reply_to(
-                message, "Ошибка обработки голосового сообщения. Попробуйте ещё раз."
+                message,
+                f"Ошибка обработки голосового сообщения{hint}. Попробуйте ещё раз.",
             )
         except Exception:
             pass
@@ -1443,23 +1567,19 @@ def start_polling():
     except ValueError:
         # Не главный поток — сигналы недоступны
         pass
-    proxy_was_used = bool(PROXY_STRING)
     try:
         while not _stop_event.is_set():
             try:
                 set_health_error(None)
                 bot.polling()
             except requests.exceptions.ConnectionError as e:
-                logger.error(f"Ошибка подключения к Telegram API: {e}")
-                set_health_error(f"ConnectionError: {e}")
-                if proxy_was_used:
-                    logger.warning(
-                        "Прокси недоступен. Переключаюсь на прямое соединение..."
-                    )
+                logger.error("Ошибка подключения к Telegram API: %s", _mask_token(e))
+                set_health_error(f"ConnectionError: {_mask_token(e)}")
+                if not _proxy_broken and proxies:
                     os.environ.pop("HTTP_PROXY", None)
                     os.environ.pop("HTTPS_PROXY", None)
                     os.environ.pop("SOCKS_PROXY", None)
-                    proxy_was_used = False
+                    _mark_proxy_broken(e)
                     create_bot()
                     continue
                 logger.info("Повтор через 10 секунд...")
@@ -1467,9 +1587,9 @@ def start_polling():
             except KeyboardInterrupt:
                 break
             except Exception as e:
-                logger.error(f"Ошибка: {e}")
-                logger.error(f"Трассировка: {traceback.format_exc()}")
-                set_health_error(f"{type(e).__name__}: {e}")
+                logger.error("Ошибка: %s", _mask_token(e))
+                logger.error(f"Трассировка: {_mask_token(traceback.format_exc())}")
+                set_health_error(f"{type(e).__name__}: {_mask_token(e)}")
                 logger.info("Перезапуск через 5 секунд...")
                 _stop_event.wait(5)
     finally:
